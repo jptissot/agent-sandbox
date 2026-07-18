@@ -1,0 +1,15 @@
+name        = "omp"
+description = "omp agent CLI"
+cmd         = ["omp"]
+needs       = ["bun"]
+install     = "curl -fsSL https://omp.sh/install.sh | bash"
+
+[[config]]
+from = "~/.omp/agent/models.yml"
+to   = ".omp/agent/models.yml"
+mode = "mount"
+
+[[config]]
+from = "~/.omp/agent/config.yml"
+to   = ".omp/agent/config.yml"
+mode = "mount"

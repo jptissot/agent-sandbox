@@ -1,0 +1,16 @@
+name        = "pi"
+description = "pi agent CLI"
+cmd         = ["pi"]
+install     = "curl -fsSL https://pi.dev/install.sh | sh"
+
+# models.json is provider config pi does not write: the host stays authoritative.
+[[config]]
+from = "~/.pi/agent/models.json"
+to   = ".pi/agent/models.json"
+mode = "mount"
+
+# settings.json is rewritten by pi, so the project gets its own copy.
+[[config]]
+from = "~/.pi/agent/settings.json"
+to   = ".pi/agent/settings.json"
+mode = "mount"

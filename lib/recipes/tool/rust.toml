@@ -1,0 +1,6 @@
+name        = "rust"
+description = "Rust toolchain (rustc + cargo)"
+detect      = ["Cargo.toml", "Cargo.lock"]
+# dnf, not rustup: rustup installs into ~/.rustup and ~/.cargo, which the
+# persisted-home mount hides at run time.
+packages    = ["rust", "cargo"]

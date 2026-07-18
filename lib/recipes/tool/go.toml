@@ -1,0 +1,10 @@
+name        = "go"
+description = "Go toolchain"
+detect      = ["go.mod", "go.sum"]
+packages    = ["golang"]
+# `go install` writes binaries to $GOBIN (~/go/bin by default). Nothing puts that
+# on PATH, so tools built with it vanish — at a bash prompt and in the agent's
+# non-interactive bash tool alike. runtime_env becomes image ENV (init renders it
+# as such), which every process inherits; a .bashrc would not, since that shell is
+# non-login. $PATH expands at image-build time against the base image's PATH.
+runtime_env = { GOBIN = "/home/agent/go/bin", PATH = "/home/agent/go/bin:$PATH" }

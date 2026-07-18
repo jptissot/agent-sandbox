@@ -1,0 +1,4 @@
+name        = "node"
+description = "Node.js + npm"
+detect      = ["package.json", "package-lock.json"]
+packages    = ["nodejs", "npm"]

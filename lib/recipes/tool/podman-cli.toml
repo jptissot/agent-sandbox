@@ -1,0 +1,23 @@
+name        = "podman-cli"
+description = "Podman CLI (remote) — drives the host engine over the mounted socket (no local engine)"
+# Pairs with AGENT_SANDBOX_ENGINE_SOCKET=1, the same as docker-cli, but for people
+# who would rather type `podman`. podman-remote is the client-only build: it never
+# starts a local engine — that path needs newuidmap and dies under --cap-drop=ALL +
+# no-new-privileges — it only speaks the podman API to the mounted socket, which the
+# launcher points it at with CONTAINER_HOST (podman ignores DOCKER_HOST). Verified
+# under the full hardening set: podman-remote 5.8 drives the host's podman 5.8,
+# `podman compose up` included.
+#
+# No detect key on purpose. docker-cli auto-selects for compose projects because the
+# Docker API is the broadest target (testcontainers, the supabase CLI speak it over
+# HTTP). This is the deliberate-preference alternative: it still shows in init's tool
+# menu, just unchecked, so choosing it is a choice rather than a default.
+#
+# docker-compose comes along because `podman compose` is only a front-end — it shells
+# out to a compose provider, and compose v2 (this package, at the /usr/libexec cli-plugins
+# path podman probes) is the one that works. podman-remote alone brings no compose.
+packages    = ["podman-remote", "docker-compose"]
+# Make `podman` mean the remote client, so a project's existing `podman ...` and
+# `podman compose ...` commands run unchanged. /usr/local/bin wins over /usr/bin on
+# PATH, and nothing else installs a `podman`, so there is nothing to shadow.
+install     = "ln -sf /usr/bin/podman-remote /usr/local/bin/podman"

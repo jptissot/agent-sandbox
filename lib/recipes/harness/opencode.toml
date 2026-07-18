@@ -1,0 +1,10 @@
+name        = "opencode"
+description = "opencode CLI"
+cmd         = ["opencode"]
+needs       = ["node"]
+install     = "npm install -g opencode-ai"
+
+[[config]]
+from = "~/.config/opencode/opencode.jsonc"
+to   = ".config/opencode/opencode.jsonc"
+mode = "mount"

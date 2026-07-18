@@ -1,0 +1,850 @@
+#!/usr/bin/env bash
+# agent-sandbox: run a coding agent in a hardened, per-project container.
+# Works with either podman or docker, auto-detected (override with
+# AGENT_SANDBOX_ENGINE=podman|docker).
+#
+# Usage:
+#   agent-sandbox                 # attach/create sandbox for $PWD, run `agent`
+#   agent-sandbox --new           # destroy + recreate the sandbox for $PWD
+#   agent-sandbox -- <cmd> [args] # run an arbitrary command instead of `agent`
+#   agent-sandbox init            # generate .agent-sandbox/ for this project
+#   agent-sandbox --help          # full usage (flags, env vars, subcommands)
+#
+# One sandbox per working directory: state and container both keyed off
+# a hash of $PWD, so re-running from the same project reconnects to the
+# same container (mirrors omp-sbx's "sandboxes are per-directory").
+
+set -euo pipefail
+
+# The script is normally symlinked into ~/.local/bin, so resolve the link to
+# find the lib/ and the base Containerfile that ship beside the real file.
+REPO_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+LIB_DIR="${AGENT_SANDBOX_LIB:-$REPO_DIR/lib}"  # relocates lib/ (parse-config.py, init.py, …)
+BASE_IMAGE="agent-sandbox-base:latest"
+
+# --- Help ---
+usage() {
+  cat <<'EOF'
+agent-sandbox — run a coding agent in a hardened, per-project container.
+
+Usage:
+  agent-sandbox                  attach/create the sandbox for $PWD, run the agent
+  agent-sandbox --new            destroy + recreate the sandbox for $PWD
+  agent-sandbox --build          rebuild the project image, then run
+  agent-sandbox --bash [-- ...]  run bash instead of the agent (extra args go to bash)
+  agent-sandbox -- <cmd> [args]  run an arbitrary command instead of the agent
+  agent-sandbox init [options]   generate .agent-sandbox/ for this project
+  agent-sandbox --help           show this help
+
+Run `agent-sandbox init --help` for init's options.
+
+Environment:
+  AGENT_SANDBOX_ENGINE         podman|docker (default: auto-detect)
+  AGENT_SANDBOX_ENGINE_SOCKET  1 to mount the host engine socket (bypasses isolation)
+  AGENT_SANDBOX_FORWARD_SSH    0|1 to force host ssh-agent forwarding off/on
+
+One sandbox per working directory: state (.agent-sandbox/state) and the container
+are keyed off a hash of $PWD.
+EOF
+}
+
+# Answered before any project setup, so `--help` prints even where .agent-sandbox/
+# is broken and without seeding state. Stops at `--` so `agent-sandbox -- cmd --help`
+# reaches cmd, and skips `init`, whose own --help is handled by init.py.
+if [ "${1:-}" != "init" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      --) break ;;
+      -h|--help) usage; exit 0 ;;
+    esac
+  done
+fi
+
+# --- Per-project identity ---
+PROJECT_DIR="$(pwd)"
+PROJECT_HASH="$(printf '%s' "$PROJECT_DIR" | sha256sum | cut -c1-12)"
+PROJECT_NAME="$(basename "$PROJECT_DIR")"
+CONTAINER_NAME="agentbox-${PROJECT_NAME}-${PROJECT_HASH}"
+PROJECT_STATE="$PROJECT_DIR/.agent-sandbox/state"
+mkdir -p "$PROJECT_STATE/home"
+# Seed ~/.inputrc so Ctrl+Backspace (backward-kill-word) works even though the
+# persisted home mount hides the image's /home/agent/.inputrc.
+[ -f "$PROJECT_STATE/home/.inputrc" ] || printf '"\C-?": backward-kill-word\n"\e[3;5~": backward-kill-word\n"\e[1;3H": backward-kill-word\n' > "$PROJECT_STATE/home/.inputrc"
+# Seed ~/.bashrc: LS_COLORS, grep colors, basic aliases, starship prompt.
+[ -f "$PROJECT_STATE/home/.bashrc" ] || cat > "$PROJECT_STATE/home/.bashrc" <<'BASHRC'
+# Colors for ls, grep
+export LS_COLORS='di=0;36:ln=0;35:so=0;33:ex=0;32:*.txt=0;36:*.md=0;36:*.rs=0;35:*.py=0;33:*.sh=0;32:*.toml=0;34:'
+export GREP_OPTIONS='--color=auto'
+
+# Aliases
+alias ll='ls -lh --color=auto'
+alias la='ls -lah --color=auto'
+
+# Starship prompt
+eval "$(starship init bash)"
+BASHRC
+
+# Seed ~/.config/starship.toml (minimal: directory, git branch/status, character).
+mkdir -p "$PROJECT_STATE/home/.config"
+[ -f "$PROJECT_STATE/home/.config/starship.toml" ] || cat > "$PROJECT_STATE/home/.config/starship.toml" <<'STARSHIP'
+format = """$directory$git_branch$git_status$character"""
+
+[directory]
+truncation_length = 4
+truncate_to_repo = true
+
+[git_branch]
+format = '[$symbol$branch]($style) '
+
+[git_status]
+ahead = '⇡${count}'
+behind = '⇣${count}'
+modified = '!${count}'
+staged = '+${count}'
+untracked = '?${count}'
+style = 'cyan'
+
+[character]
+success_symbol = '[>](bold green)'
+error_symbol = '[x](bold red)'
+STARSHIP
+
+# --- Per-project configuration (.agent-sandbox/config.toml) ---
+# Parsed by lib/parse-config.py, never sourced: a config file cannot run host
+# code. The parser emits NUL-delimited key=value records, because TOML strings
+# may contain spaces and newlines.
+CONFIG_DIR="$PROJECT_DIR/.agent-sandbox"
+CONFIG_FILE="$CONFIG_DIR/config.toml"
+CONFIG_LOCAL_FILE="$CONFIG_DIR/config.local.toml"
+PROJECT_CONTAINERFILE="$CONFIG_DIR/Containerfile"
+IMAGE_HASH_FILE="$PROJECT_STATE/image.hash"
+
+# Image tags are stricter than container names: lowercase [a-z0-9._-] only. The
+# hash already carries uniqueness, so the name is cosmetic and may be mangled.
+IMAGE_TAG="agent-sandbox-$(printf '%s' "$PROJECT_NAME" \
+  | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9._-' '-')-${PROJECT_HASH}:latest"
+
+CFG_IMAGE=""
+CFG_ENV_FILE=""
+CFG_NETWORK_MODE=""
+CFG_MEMORY=""
+CFG_CPUS=""
+CFG_PIDS=""
+CFG_CMD=()
+CFG_PORTS=()
+CFG_FROM=()
+CFG_TO=()
+CFG_MODE=()
+CFG_ENV=()
+CFG_SSH_FORWARD=""
+
+containerfile_fingerprint() {
+  sha256sum "$PROJECT_CONTAINERFILE" | cut -d' ' -f1
+}
+
+# The persisted home is keyed by a hash of the project path and lives off under
+# the state root, so nothing in the project points at it and an agent inside the
+# container cannot name it either. Print it on the way in: it is the path you
+# need to back up, inspect, or clear when a tool "forgets" what it installed.
+# Called from the launch paths only — announcing a mount a gate just refused
+# would name a directory nothing is running out of.
+announce_home() {
+  echo ">> home: $PROJECT_STATE/home" >&2
+}
+
+# Is the Containerfile still waiting to be approved? Gate 1 below acts on this;
+# gate 2's message also reads it, so a project that trips both gates can be told
+# the one command that clears both.
+containerfile_needs_approval() {
+  [ -f "$PROJECT_CONTAINERFILE" ] || return 1
+  local stored
+  stored="$(cat "$IMAGE_HASH_FILE" 2>/dev/null || true)"
+  if [ -z "$stored" ]; then
+    return 0
+  fi
+  [ "$stored" != "$(containerfile_fingerprint)" ]
+}
+
+# The base is shared by every project image, so build it once, on demand.
+#
+# $IMAGE, not $IMAGE_TAG: the tag that runs is the one config.toml names, and
+# recomputing a tag from $PWD would build something else. IMAGE_TAG exists only
+# so `init` can generate a tag; the launcher never recomputes one.
+build_image() {
+  if ! "$ENGINE" image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+    echo ">> building $BASE_IMAGE" >&2
+    "$ENGINE" build -t "$BASE_IMAGE" -f "$REPO_DIR/Containerfile" "$REPO_DIR"
+  fi
+  echo ">> building $IMAGE" >&2
+  "$ENGINE" build -t "$IMAGE" -f "$PROJECT_CONTAINERFILE" "$CONFIG_DIR"
+  containerfile_fingerprint >"$IMAGE_HASH_FILE"
+}
+
+# --- init subcommand ---
+# Dispatched before load_config: at init time there may be no config to load, and
+# a project whose config.toml is broken is exactly one that needs init to run.
+if [ "${1:-}" = "init" ]; then
+  shift
+  # `init --help`/`-h`: let init.py print its usage, then stop. Its exit 0 is
+  # indistinguishable from a successful init below, which would fall through to a
+  # build — so this must short-circuit before that.
+  for arg in "$@"; do
+    case "$arg" in
+      -h|--help)
+        python3 "$LIB_DIR/init.py" --project "$PROJECT_DIR" --image-tag "$IMAGE_TAG" "$@"
+        exit $?
+        ;;
+    esac
+  done
+  # `|| rc=$?`, not `if ! python3`: inside `if !`, $? is the *negated* status, so
+  # a local-mode exit would read as 0 and we would build an unreviewed file.
+  rc=0
+  python3 "$LIB_DIR/init.py" --project "$PROJECT_DIR" --image-tag "$IMAGE_TAG" "$@" || rc=$?
+  case "$rc" in
+    0) ;;
+    3) exit 0 ;;   # local mode: init said do not build, and said why
+    *) exit "$rc" ;;
+  esac
+  # Pick the engine early: the normal selection below happens after load_config.
+  if [ -n "${AGENT_SANDBOX_ENGINE:-}" ]; then
+    ENGINE="$AGENT_SANDBOX_ENGINE"
+  elif command -v podman >/dev/null 2>&1; then
+    ENGINE="podman"
+  elif command -v docker >/dev/null 2>&1; then
+    ENGINE="docker"
+  else
+    echo "agent-sandbox: neither podman nor docker found on PATH" >&2
+    exit 1
+  fi
+  # init just wrote config.toml; $IMAGE is normally resolved by load_config,
+  # which this path skips, so resolve it from the tag init was handed.
+  IMAGE="$IMAGE_TAG"
+  build_image
+  exit 0
+fi
+
+load_config() {
+  [ -f "$CONFIG_FILE" ] || [ -f "$CONFIG_LOCAL_FILE" ] || return 0
+
+  if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import tomllib' 2>/dev/null; then
+    echo "agent-sandbox: $CONFIG_FILE needs python3 3.11+ (tomllib) on the host" >&2
+    exit 1
+  fi
+
+
+  local parsed rec key value idx rc=0
+  parsed="$(mktemp)"
+  # Not $(...): command substitution strips NUL bytes, which are the framing.
+  #
+  # `|| rc=$?`, not `if ! python3 ...`: inside `if !`, $? is the *negated*
+  # status, so a rejected config would propagate 0 and the launch would
+  # silently succeed with no config applied.
+  # Both paths, always: the parser treats an absent file as empty, so the split
+  # needs no branching here.
+  python3 "$LIB_DIR/parse-config.py" "$CONFIG_FILE" "$CONFIG_LOCAL_FILE" >"$parsed" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$parsed"
+    exit "$rc"
+  fi
+
+  while IFS= read -r -d '' rec; do
+    key="${rec%%=*}"
+    value="${rec#*=}"
+    case "$key" in
+      image)            CFG_IMAGE="$value" ;;
+      cmd)              CFG_CMD+=("$value") ;;
+      env_file)         CFG_ENV_FILE="$value" ;;
+      network.mode)     CFG_NETWORK_MODE="$value" ;;
+      network.ports)    CFG_PORTS+=("$value") ;;
+      resources.memory) CFG_MEMORY="$value" ;;
+      resources.cpus)   CFG_CPUS="$value" ;;
+      resources.pids)   CFG_PIDS="$value" ;;
+      config.*.from)    idx="${key#config.}"; CFG_FROM[${idx%.from}]="$value" ;;
+      config.*.to)      idx="${key#config.}"; CFG_TO[${idx%.to}]="$value" ;;
+      config.*.mode)    idx="${key#config.}"; CFG_MODE[${idx%.mode}]="$value" ;;
+      env.*)            CFG_ENV+=("${key#env.}=$value") ;;
+      ssh.forward)      CFG_SSH_FORWARD="$value" ;;
+      *)
+        echo "agent-sandbox: internal error: parser emitted unknown key '$key'" >&2
+        rm -f "$parsed"
+        exit 1
+        ;;
+    esac
+  done <"$parsed"
+  rm -f "$parsed"
+}
+load_config
+
+# --- Settings: env var > config.toml > built-in default ---
+IMAGE="${AGENT_SANDBOX_IMAGE:-${CFG_IMAGE:-agent-sandbox:latest}}"
+MEMORY="${AGENT_SANDBOX_MEMORY:-${CFG_MEMORY:-4g}}"
+CPUS="${AGENT_SANDBOX_CPUS:-${CFG_CPUS:-2}}"
+PIDS_LIMIT="${AGENT_SANDBOX_PIDS:-${CFG_PIDS:-512}}"
+# An array, because config.toml's cmd carries its own arguments.
+if [ -n "${AGENT_SANDBOX_CMD:-}" ]; then
+  DEFAULT_CMD=("$AGENT_SANDBOX_CMD")
+elif [ "${#CFG_CMD[@]}" -gt 0 ]; then
+  DEFAULT_CMD=("${CFG_CMD[@]}")
+else
+  DEFAULT_CMD=(agent)
+fi
+
+# --- Config drift ---
+# A container pins its config at create time; the resume path cannot change a
+# running container's mounts (the same trap as image pinning). Warn rather than
+# recreate: destroying a live agent session because a file was edited is the
+# worse failure.
+FINGERPRINT_FILE="$PROJECT_STATE/config.hash"
+
+# Each file is framed by a NUL-delimited label. Concatenating the contents raw
+# leaves no file boundary, so moving a key from config.toml to config.local.toml
+# hashes identically — a real edit that would raise no drift warning and, for a
+# gated key, need no fresh approval.
+config_fingerprint() {
+  {
+    if [ -f "$CONFIG_FILE" ]; then printf 'config.toml\0'; cat "$CONFIG_FILE"; printf '\0'; fi
+    if [ -f "$CONFIG_LOCAL_FILE" ]; then printf 'config.local.toml\0'; cat "$CONFIG_LOCAL_FILE"; printf '\0'; fi
+    if [ -n "$CFG_ENV_FILE" ] && [ -f "$CFG_ENV_FILE" ]; then printf 'env\0'; cat "$CFG_ENV_FILE"; printf '\0'; fi
+  } | sha256sum | cut -d' ' -f1
+}
+CONFIG_FP="$(config_fingerprint)"
+# --- Gate 2: config keys that widen the sandbox ---
+# config.toml cannot execute, and most of it is inert: image, cmd, [resources]
+# and loopback ports cannot widen the sandbox, so gating them would be friction
+# with no payoff. These keys can, and a committed one is someone else's choice
+# rather than your bad default.
+#
+# Reads CFG_*, which load_config populated from the *merged* config: a local
+# override that reintroduces a gated key is gated exactly like a committed one.
+# Env vars are deliberately absent from this — AGENT_SANDBOX_NETWORK=host is the
+# user asking for it out loud.
+config_gate_reason() {
+  case "${CFG_NETWORK_MODE:-}" in
+    "" | pasta | slirp4netns | none) ;;
+    *)
+      printf 'sets network.mode = "%s", which gives up this sandbox'\''s network isolation' \
+        "$CFG_NETWORK_MODE"
+      return 0
+      ;;
+  esac
+  local port
+  for port in ${CFG_PORTS[@]+"${CFG_PORTS[@]}"}; do
+    case "$port" in
+      127.0.0.1:* | localhost:* | \[::1\]:*) ;;
+      *)
+        printf 'publishes "%s" beyond loopback, reaching the sandbox from the LAN' "$port"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Every flag still outstanding, not just the calling gate's own. The two gates are
+# independent and one project can trip both, and each flag re-arms the other gate:
+# --build alone leaves the config gate to fire (it tests $NEW), and --new alone
+# leaves the Containerfile unapproved. A message naming only its own flag sends the
+# user between the two forever.
+pending_approval_flags() {
+  local flags=""
+  if config_gate_reason >/dev/null \
+     && [ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$CONFIG_FP" ]; then
+    flags="--new"
+  fi
+  if containerfile_needs_approval; then
+    flags="${flags:+$flags }--build"
+  fi
+  printf '%s' "$flags"
+}
+
+# --- Pick the engine ---
+if [ -n "${AGENT_SANDBOX_ENGINE:-}" ]; then
+  ENGINE="$AGENT_SANDBOX_ENGINE"
+elif command -v podman >/dev/null 2>&1; then
+  ENGINE="podman"
+elif command -v docker >/dev/null 2>&1; then
+  ENGINE="docker"
+else
+  echo "agent-sandbox: neither podman nor docker found on PATH" >&2
+  exit 1
+fi
+
+# --- Optional: the host's container engine socket ---
+# This is not a widening of the sandbox; for this launch it is the end of it.
+# Anything that reaches this socket can start a container on the *host* mounting
+# any path you can read, so every control below is bypassed rather than loosened:
+# what it spawns is a sibling on the host, not a child of the sandbox.
+#
+# An env var and not a config key for that reason. Typing it is the approval, and
+# the approval expires with the shell command. A key in a file would be a
+# standing grant, and — because mounts are fixed at creation — one you could turn
+# "off" while a container created with the socket carried on holding it.
+ENGINE_SOCKET_DEST="/run/docker.sock"
+WANT_ENGINE_SOCKET=0
+if [ "${AGENT_SANDBOX_ENGINE_SOCKET:-0}" = "1" ]; then
+  WANT_ENGINE_SOCKET=1
+  if [ "$ENGINE" = "podman" ]; then
+    ENGINE_SOCKET="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"
+  else
+    ENGINE_SOCKET="/var/run/docker.sock"
+  fi
+  # Rootless podman's socket is not listening until enabled, so this is the
+  # common first failure. Fail here rather than mounting nothing and leaving
+  # DOCKER_HOST dangling — that surfaces an hour later as a client timeout with
+  # nothing pointing back to the cause.
+  if [ ! -S "$ENGINE_SOCKET" ]; then
+    echo "agent-sandbox: AGENT_SANDBOX_ENGINE_SOCKET=1 but no engine socket at" >&2
+    echo "agent-sandbox: $ENGINE_SOCKET" >&2
+    if [ "$ENGINE" = "podman" ]; then
+      echo "agent-sandbox: start it with: systemctl --user enable --now podman.socket" >&2
+    else
+      echo "agent-sandbox: is the docker daemon running?" >&2
+    fi
+    exit 1
+  fi
+fi
+
+# --- Optional: forward the host's ssh-agent ---
+# Lets git inside the sandbox authenticate (private Go modules, private clones)
+# without the private key ever entering it: only the agent socket is mounted, so
+# the sandbox can *use* the key while it runs but cannot read it. Lower-stakes
+# than the engine socket above — which is why a standing per-project toggle is
+# allowed for it, but only in config.local.toml (gitignored), so it never
+# forwards a teammate's agent on clone. The env var overrides the file.
+SSH_SOCK_DEST="/run/ssh-agent.sock"
+WANT_SSH_FORWARD=0
+case "${AGENT_SANDBOX_FORWARD_SSH:-}" in
+  1) WANT_SSH_FORWARD=1 ;;
+  0) WANT_SSH_FORWARD=0 ;;
+  "") [ "$CFG_SSH_FORWARD" = "true" ] && WANT_SSH_FORWARD=1 ;;
+  # Reject anything else rather than fall through to off: a truthy-looking value
+  # like =true would otherwise silently disable forwarding *and* override a
+  # [ssh] forward = true in config, with no hint why git auth then fails.
+  *)
+    echo "agent-sandbox: AGENT_SANDBOX_FORWARD_SSH must be 0 or 1, got '${AGENT_SANDBOX_FORWARD_SSH}'" >&2
+    exit 1
+    ;;
+esac
+if [ "$WANT_SSH_FORWARD" -eq 1 ]; then
+  # Fail here, before any create, the same way the engine socket does: a dangling
+  # SSH_AUTH_SOCK otherwise surfaces later as an opaque "Permission denied" from
+  # git with nothing pointing back to the cause.
+  if [ -z "${SSH_AUTH_SOCK:-}" ] || [ ! -S "$SSH_AUTH_SOCK" ]; then
+    echo "agent-sandbox: ssh agent forwarding was requested, but no agent socket" >&2
+    echo "agent-sandbox: is reachable at \$SSH_AUTH_SOCK (${SSH_AUTH_SOCK:-unset})." >&2
+    echo "agent-sandbox: start one and load your key, e.g.: eval \"\$(ssh-agent -s)\" && ssh-add" >&2
+    exit 1
+  fi
+fi
+
+# --- Parse args ---
+NEW=0
+BUILD=0
+BASH=0
+while true; do
+  case "${1:-}" in
+    --new)   NEW=1; shift ;;
+    --build) BUILD=1; shift ;;
+    --bash)  BASH=1; shift ;;
+    *)       break ;;
+  esac
+done
+if [ "$BASH" -eq 1 ]; then
+  RUN_CMD=(bash)
+  if [ "${1:-}" = "--" ]; then
+    shift
+    RUN_CMD+=("$@")
+  elif [ "$#" -gt 0 ]; then
+    RUN_CMD+=("$@")
+  fi
+else
+  RUN_CMD=("${DEFAULT_CMD[@]}")
+  if [ "${1:-}" = "--" ]; then
+    shift
+    RUN_CMD=("$@")
+  elif [ "$#" -gt 0 ]; then
+    RUN_CMD=("${DEFAULT_CMD[@]}" "$@")
+  fi
+fi
+# --new is the approval: it recreates the container, which rewrites CONFIG_FP.
+if [ "$NEW" -eq 0 ] && GATE_REASON="$(config_gate_reason)"; then
+  if [ "$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)" != "$CONFIG_FP" ]; then
+    # The directory, not config.toml: the gate reads the *merged* config, so the
+    # key may have come from either file, and naming the committed one sends the
+    # reader to an innocent file when their own local override set it.
+    echo "agent-sandbox: $CONFIG_DIR $GATE_REASON." >&2
+    echo "agent-sandbox: Review it, then approve with: agent-sandbox $(pending_approval_flags)" >&2
+    exit 1
+  fi
+fi
+
+# Network isolation between sandboxes. The two engines need different answers:
+#
+# - podman: a bridge network is NOT an isolation boundary. Netavark gives each
+#   named network its own subnet, but the host routes between them, so a sandbox
+#   on one bridge can still reach a sandbox on another by IP (only DNS is
+#   scoped). pasta instead gives the container its own userspace network stack,
+#   NAT'd out to the internet with no route back to other containers, the host's
+#   loopback, or the host's LAN address. Verified: internet yes, everything else
+#   no. slirp4netns is the fallback for hosts without passt installed.
+# - docker: no pasta. Docker does isolate user-defined bridges from one another
+#   (the DOCKER-ISOLATION-STAGE iptables chains), so a per-project bridge is the
+#   right call there.
+if [ -n "${AGENT_SANDBOX_NETWORK:-}" ]; then
+  NETWORK="$AGENT_SANDBOX_NETWORK"
+elif [ -n "$CFG_NETWORK_MODE" ]; then
+  NETWORK="$CFG_NETWORK_MODE"
+elif [ "$ENGINE" = "podman" ]; then
+  if command -v pasta >/dev/null 2>&1; then
+    NETWORK="pasta"
+  else
+    NETWORK="slirp4netns"
+  fi
+else
+  NETWORK="agent-sandbox-${PROJECT_HASH}"
+fi
+
+container_exists() {
+  "$ENGINE" inspect "$CONTAINER_NAME" >/dev/null 2>&1
+}
+# Ground truth from the engine, not from a marker we wrote beside config.hash: a
+# stored flag can desync from the container it describes, and this check is worth
+# having only because it cannot be wrong.
+container_has_engine_socket() {
+  "$ENGINE" inspect -f "{{range .Mounts}}{{if eq .Destination \"$ENGINE_SOCKET_DEST\"}}yes{{end}}{{end}}" \
+    "$CONTAINER_NAME" 2>/dev/null | grep -q yes
+}
+container_has_ssh_socket() {
+  "$ENGINE" inspect -f "{{range .Mounts}}{{if eq .Destination \"$SSH_SOCK_DEST\"}}yes{{end}}{{end}}" \
+    "$CONTAINER_NAME" 2>/dev/null | grep -q yes
+}
+# The host path bound to the ssh socket at create time. Fixed for the container's
+# life, so on resume it may no longer be the agent $SSH_AUTH_SOCK now points at.
+container_ssh_socket_source() {
+  "$ENGINE" inspect -f "{{range .Mounts}}{{if eq .Destination \"$SSH_SOCK_DEST\"}}{{.Source}}{{end}}{{end}}" \
+    "$CONTAINER_NAME" 2>/dev/null
+}
+container_running() {
+  [ "$("$ENGINE" inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" = "true" ]
+}
+
+# `run -d` and `start` both return before the container's process is necessarily
+# up, and a container that starts and immediately dies still "exists" — so every
+# later invocation would resume it, watch it die, and fail on exec. Fail loudly
+# here instead, with the container's own logs.
+wait_until_running() {
+  for _ in $(seq 1 50); do
+    container_running && return 0
+    sleep 0.1
+  done
+  echo "agent-sandbox: container $CONTAINER_NAME did not stay running" >&2
+  echo "agent-sandbox: exit code: $("$ENGINE" inspect -f '{{.State.ExitCode}}' "$CONTAINER_NAME" 2>/dev/null)" >&2
+  echo "--- container logs ---" >&2
+  "$ENGINE" logs "$CONTAINER_NAME" 2>&1 | tail -20 >&2
+  echo "----------------------" >&2
+  echo "agent-sandbox: try 'agent-sandbox --new' to rebuild it from scratch" >&2
+  exit 1
+}
+
+# --- Build the project image, behind the approval gate ---
+# .agent-sandbox/ is meant to be committed, so a Containerfile may arrive from a
+# git clone — and cloning a repo you do not trust and sandboxing it is this
+# tool's core use case. A build RUN happens *outside* the sandbox's runtime
+# protections, before --cap-drop, --read-only and the isolated network are what
+# contains it. So it is never built until the user has been shown it once.
+#
+# Approval is content-addressed, which makes first-use and drift one mechanism.
+if [ -f "$PROJECT_CONTAINERFILE" ]; then
+  stored_image_fp="$(cat "$IMAGE_HASH_FILE" 2>/dev/null || true)"
+  current_image_fp="$(containerfile_fingerprint)"
+  if [ "$BUILD" -eq 1 ]; then
+    build_image                     # --build IS the approval
+  elif [ -z "$stored_image_fp" ]; then
+    echo "agent-sandbox: $CONFIG_DIR/Containerfile runs shell at build time and has" >&2
+    echo "agent-sandbox: not been approved here. Review it, then: agent-sandbox $(pending_approval_flags)" >&2
+    exit 1
+  elif [ "$stored_image_fp" != "$current_image_fp" ]; then
+    echo "agent-sandbox: $CONFIG_DIR/Containerfile changed since you approved it." >&2
+    echo "agent-sandbox: Review it, then: agent-sandbox $(pending_approval_flags)" >&2
+    exit 1
+  elif ! "$ENGINE" image inspect "$IMAGE" >/dev/null 2>&1; then
+    # Approved content, image gone (podman image rm). Nothing to re-read.
+    build_image
+  fi
+elif [ "$BUILD" -eq 1 ]; then
+  echo "agent-sandbox: no .agent-sandbox/Containerfile to build — run 'agent-sandbox init'" >&2
+  exit 1
+fi
+
+if [ "$NEW" -eq 1 ] && container_exists; then
+  echo ">> removing existing sandbox for $PROJECT_DIR" >&2
+  "$ENGINE" rm -f "$CONTAINER_NAME" >/dev/null
+fi
+
+# --- Resume path ---
+if container_exists; then
+  # Mounts are fixed at creation, so a mismatch cannot be reconciled by resuming
+  # — only by recreating. An error rather than a silent recreate: an env var
+  # differing between two shells is not consent to destroy a running agent.
+  HAVE_ENGINE_SOCKET=0
+  container_has_engine_socket && HAVE_ENGINE_SOCKET=1
+  if [ "$HAVE_ENGINE_SOCKET" -ne "$WANT_ENGINE_SOCKET" ]; then
+    if [ "$WANT_ENGINE_SOCKET" -eq 1 ]; then
+      echo "agent-sandbox: AGENT_SANDBOX_ENGINE_SOCKET=1, but this sandbox was" >&2
+      echo "agent-sandbox: created without the host engine socket." >&2
+    else
+      # The direction that matters: never hand back a socket nobody asked for.
+      echo "agent-sandbox: this sandbox was created with the host engine socket" >&2
+      echo "agent-sandbox: mounted, and this launch did not ask for it." >&2
+    fi
+    echo "agent-sandbox: recreate it with: agent-sandbox --new" >&2
+    exit 1
+  fi
+  HAVE_SSH_FORWARD=0
+  container_has_ssh_socket && HAVE_SSH_FORWARD=1
+  if [ "$HAVE_SSH_FORWARD" -ne "$WANT_SSH_FORWARD" ]; then
+    if [ "$WANT_SSH_FORWARD" -eq 1 ]; then
+      echo "agent-sandbox: ssh agent forwarding was requested, but this sandbox" >&2
+      echo "agent-sandbox: was created without it." >&2
+    else
+      echo "agent-sandbox: this sandbox was created with ssh agent forwarding" >&2
+      echo "agent-sandbox: and this launch did not ask for it." >&2
+    fi
+    echo "agent-sandbox: recreate it with: agent-sandbox --new" >&2
+    exit 1
+  fi
+  # State matches. But the socket bind is fixed at create, so if the agent has
+  # since restarted onto a new path, this sandbox still points at the old one and
+  # git over ssh fails silently. We passed the -S check above, so $SSH_AUTH_SOCK is
+  # live now; warn (don't fail) when it no longer matches what was mounted.
+  if [ "$WANT_SSH_FORWARD" -eq 1 ]; then
+    SSH_SRC="$(container_ssh_socket_source)"
+    if [ -n "$SSH_SRC" ] && [ "$SSH_SRC" != "$SSH_AUTH_SOCK" ]; then
+      echo "agent-sandbox: warning: this sandbox forwards the ssh-agent socket it was" >&2
+      echo "agent-sandbox: created with ($SSH_SRC), but \$SSH_AUTH_SOCK now points at" >&2
+      echo "agent-sandbox: $SSH_AUTH_SOCK. If git over ssh fails, --new to rebind it." >&2
+    fi
+  fi
+  STORED_FP="$(cat "$FINGERPRINT_FILE" 2>/dev/null || true)"
+  if [ "$STORED_FP" != "$CONFIG_FP" ]; then
+    echo "agent-sandbox: warning: config changed since sandbox created; --new to apply" >&2
+  fi
+  if ! container_running; then
+    "$ENGINE" start "$CONTAINER_NAME" >/dev/null
+    wait_until_running
+  fi
+  announce_home
+  exec "$ENGINE" exec -it "$CONTAINER_NAME" "${RUN_CMD[@]}"
+fi
+
+# --- Fresh create ---
+# Only bridge-style networks are objects that need creating; pasta/slirp4netns/
+# none/host are modes, and `network create` on them would be an error.
+case "$NETWORK" in
+  pasta | slirp4netns | none | host | container:*) ;;
+  *) "$ENGINE" network create "$NETWORK" >/dev/null 2>&1 || true ;;
+esac
+
+RUN_ARGS=(
+  run -d
+  --name "$CONTAINER_NAME"
+  --cap-drop=ALL
+  --security-opt no-new-privileges
+  --read-only
+  --tmpfs /tmp:rw,size=512m,mode=1777
+  --memory="$MEMORY"
+  --cpus="$CPUS"
+  --pids-limit "$PIDS_LIMIT"
+  --network "$NETWORK"
+  # The image's USER is agent (uid 1000) and $HOME must resolve to its home
+  # regardless of how the uid maps, or a read-only / would swallow agent writes.
+  -e HOME=/home/agent
+  -v "$PROJECT_DIR:/workspace:Z"
+  -v "$PROJECT_STATE/home:/home/agent:Z"
+)
+# ${arr[@]+"${arr[@]}"} — expand only when set, so `set -u` tolerates empty.
+for port in ${CFG_PORTS[@]+"${CFG_PORTS[@]}"}; do
+  RUN_ARGS+=(-p "$port")
+done
+
+# [env] from config.toml/config.local.toml. Before --env-file so a secret there
+# overrides a committed default; the quoted array expansion keeps a value with
+# spaces as one argument.
+for kv in ${CFG_ENV[@]+"${CFG_ENV[@]}"}; do
+  RUN_ARGS+=(-e "$kv")
+done
+
+if [ -n "$CFG_ENV_FILE" ]; then
+  # --env-file also gives passthrough: a bare NAME line (no '=') takes its
+  # value from the engine process's own environment.
+  RUN_ARGS+=(--env-file "$CFG_ENV_FILE")
+fi
+
+# UID mapping differs by engine:
+# - podman (rootless): keep-id must pin uid/gid to the image's agent user. Bare
+#   keep-id maps your host uid to the *same* number inside, which on a host uid
+#   != 1000 leaves the process unable to write its own /home/agent.
+# - docker: no keep-id concept; run as the host uid so bind-mount ownership lines
+#   up. The uid may have no /etc/passwd entry inside, hence the explicit HOME.
+if [ "$ENGINE" = "podman" ]; then
+  RUN_ARGS+=(--userns=keep-id:uid=1000,gid=1000)
+else
+  RUN_ARGS+=(--user "$(id -u):$(id -g)")
+fi
+
+# Convenience: forward gh CLI auth if present on host (opt out by unsetting
+# AGENT_SANDBOX_FORWARD_GH=0 — see omp-sbx's README for the security tradeoff
+# this implies: it's a convenience mount, not a security boundary).
+#
+# :z (shared), not :Z (private): every sandbox mounts this same host directory,
+# and :Z stamps it with a per-container private SELinux category, so each new
+# sandbox would relabel it out from under the ones already running.
+if [ "${AGENT_SANDBOX_FORWARD_GH:-1}" = "1" ] && [ -f "$HOME/.config/gh/hosts.yml" ]; then
+  # Pre-create the mountpoint, for the same reason apply_config_entries does:
+  # this bind nests inside the /home/agent one, so a mountpoint the runtime has
+  # to materialise is created by container-root and outlives the container as a
+  # root-owned directory in the persisted home. Rootless, we can then neither
+  # relabel it — which fails the next run's :Z and locks the sandbox out of its
+  # own home — nor remove it without `podman unshare`.
+  mkdir -p "$PROJECT_STATE/home/.config/gh"
+  RUN_ARGS+=(-v "$HOME/.config/gh:/home/agent/.config/gh:z")
+fi
+
+# No :z or :Z here, unlike the gh mount. Relabelling is both harmful and useless
+# for a socket: harmful because this is a *live* socket the host's own podman and
+# every other sandbox are using, and a relabel rewrites it out from under them;
+# useless because SELinux denies the connect(), not the open(). The check that
+# actually fires is container_t -> connectto on the server, which no file label
+# affects. Verified against real podman: with :z the mount succeeds, ownership
+# looks right, and every connection still returns EACCES.
+#
+# label=type:container_runtime_t is the type permitted to talk to the engine
+# socket. It keeps SELinux confinement — label=disable also works and is what
+# most guides reach for, but it switches confinement off wholesale, and this
+# launch is compromised enough already.
+#
+# Mounted at docker.sock even under podman: testcontainers, the supabase CLI and
+# the docker CLI all probe that path and DOCKER_HOST, and podman's socket speaks
+# the Docker API — being a drop-in for those clients is the point of it.
+if [ "$WANT_ENGINE_SOCKET" -eq 1 ]; then
+  RUN_ARGS+=(-v "$ENGINE_SOCKET:$ENGINE_SOCKET_DEST")
+  RUN_ARGS+=(-e "DOCKER_HOST=unix://$ENGINE_SOCKET_DEST")
+  # podman-remote (the podman-cli recipe) reads CONTAINER_HOST, never DOCKER_HOST.
+  # Set both and either client reaches the same socket; a docker-only image just
+  # ignores the one it does not read. Same value — podman's socket serves both APIs.
+  RUN_ARGS+=(-e "CONTAINER_HOST=unix://$ENGINE_SOCKET_DEST")
+  # podman only: verified there. The docker + SELinux combination is untested,
+  # and guessing a flag onto an engine we have not exercised would trade a clear
+  # failure for a confusing one.
+  if [ "$ENGINE" = "podman" ]; then
+    RUN_ARGS+=(--security-opt "label=type:container_runtime_t")
+  fi
+fi
+
+# ssh-agent forward. No :z/:Z on the socket — same reasoning as the engine
+# socket: relabelling a live shared socket is harmful, and SELinux denies the
+# connect(), not the open().
+#
+# NOTE: unlike the engine socket, the SELinux label this socket's server needs is
+# not yet verified. On an SELinux host, if git fails with a connect EACCES, that
+# is the known gap (see the spec's open items) — the mount and env are correct.
+if [ "$WANT_SSH_FORWARD" -eq 1 ]; then
+  RUN_ARGS+=(-v "$SSH_AUTH_SOCK:$SSH_SOCK_DEST")
+  RUN_ARGS+=(-e "SSH_AUTH_SOCK=$SSH_SOCK_DEST")
+
+  # Host-key trust. Defer entirely to a GIT_SSH_COMMAND the user set in [env]: if
+  # they took control of the ssh invocation, layering our own -o flags on top
+  # would clobber theirs.
+  user_set_git_ssh=0
+  for kv in ${CFG_ENV[@]+"${CFG_ENV[@]}"}; do
+    case "$kv" in GIT_SSH_COMMAND=*) user_set_git_ssh=1 ;; esac
+  done
+  if [ "$user_set_git_ssh" -eq 0 ]; then
+    # UserKnownHostsFile must be writable so accept-new (trust-on-first-use) can
+    # record new keys, so it is the persisted-home file — never a read-only mount.
+    # The host's own known_hosts, when present, is mounted read-only as an
+    # *additional* source (GlobalKnownHostsFile) so hosts it already trusts need
+    # no first-connect prompt. This is why presence of a host known_hosts that
+    # lacks the target host no longer wedges the fetch: accept-new still applies.
+    mkdir -p "$PROJECT_STATE/home/.ssh"
+    ssh_opts="-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/home/agent/.ssh/known_hosts"
+    if [ -f "$HOME/.ssh/known_hosts" ]; then
+      # Pre-create the mountpoint file, same as apply_config_entries: a file bind
+      # whose destination the runtime has to materialise leaves a root-owned node
+      # we cannot then relabel or remove.
+      [ -e "$PROJECT_STATE/home/.ssh/known_hosts.host" ] || : >"$PROJECT_STATE/home/.ssh/known_hosts.host"
+      RUN_ARGS+=(-v "$HOME/.ssh/known_hosts:/home/agent/.ssh/known_hosts.host:ro,z")
+      ssh_opts="$ssh_opts -o GlobalKnownHostsFile=/home/agent/.ssh/known_hosts.host"
+    fi
+    RUN_ARGS+=(-e "GIT_SSH_COMMAND=ssh $ssh_opts")
+  fi
+fi
+
+# Optional: point at a hardened OCI runtime instead of the default
+# (e.g. gVisor's runsc — no /dev/kvm required, works under either engine).
+if [ -n "${AGENT_SANDBOX_RUNTIME:-}" ]; then
+  RUN_ARGS+=(--runtime "$AGENT_SANDBOX_RUNTIME")
+fi
+
+# --- Apply [[config]] entries ---
+# These name single files, not directories: omp/pi/opencode keep config and
+# state in one directory, so the tool's dbs, sessions and memories stay in this
+# project's persisted home and only the config file comes from the host.
+#
+#   mount: bind read-only, the host file stays authoritative and edits propagate
+#   seed:  copy once, after which the project owns a writable copy
+#
+# ro,z (shared), not :Z: every sandbox mounts the same host config file, and :Z
+# stamps it with a per-container private SELinux category, relabelling it out
+# from under the sandboxes already running. Note that :z does relabel the host
+# file — the same side effect the gh mount above already has.
+apply_config_entries() {
+  local i src dest_rel dest_host real_home real_dest
+  # Resolved, so a symlinked state root compares equal rather than tripping the
+  # guard below.
+  real_home="$(realpath -m "$PROJECT_STATE/home")"
+
+  for i in "${!CFG_FROM[@]}"; do
+    src="${CFG_FROM[$i]}"
+    dest_rel="${CFG_TO[$i]}"
+    dest_host="$PROJECT_STATE/home/$dest_rel"
+
+    # The sandbox owns /home/agent and writes there as this host uid, so it can
+    # plant a symlink and redirect the host-side writes below anywhere the user
+    # can write. The parser's `to` check cannot catch that: it validates the
+    # config string, but this escape lives on the filesystem. Resolve the whole
+    # path — including the final component, since `: >` follows a dangling
+    # symlink — and refuse anything landing outside the persisted home.
+    real_dest="$(realpath -m "$dest_host")"
+    case "$real_dest/" in
+      "$real_home"/*) ;;
+      *)
+        echo "agent-sandbox: [[config]] to '$dest_rel' resolves outside the persisted home ($real_dest) — refusing" >&2
+        echo "agent-sandbox: a symlink under $real_home is redirecting it; remove it or use --new after clearing the sandbox home" >&2
+        exit 1
+        ;;
+    esac
+    mkdir -p "$(dirname "$dest_host")"
+
+    case "${CFG_MODE[$i]}" in
+      mount)
+        # Pre-create the mountpoint inside the persisted home so the bind lands
+        # file-onto-file rather than relying on the runtime to materialise it.
+        [ -e "$dest_host" ] || : >"$dest_host"
+        RUN_ARGS+=(-v "$src:/home/agent/$dest_rel:ro,z")
+        ;;
+      seed)
+        # Only when absent — delete the file to re-seed on the next create.
+        # -p preserves mode: ~/.pi/agent/auth.json is 600 and must stay 600.
+        [ -e "$dest_host" ] || cp -p "$src" "$dest_host"
+        ;;
+    esac
+  done
+}
+apply_config_entries
+
+"$ENGINE" "${RUN_ARGS[@]}" "$IMAGE" sleep infinity >/dev/null
+printf '%s' "$CONFIG_FP" >"$FINGERPRINT_FILE"
+wait_until_running
+announce_home
+exec "$ENGINE" exec -it "$CONTAINER_NAME" "${RUN_CMD[@]}"

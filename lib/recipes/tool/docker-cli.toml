@@ -1,0 +1,19 @@
+name        = "docker-cli"
+description = "Docker CLI — drives whatever DOCKER_HOST points at (no daemon)"
+# Pairs with AGENT_SANDBOX_ENGINE_SOCKET=1, which mounts the host's engine socket
+# and sets DOCKER_HOST but installs no client: testcontainers speaks the API over
+# HTTP and needs none, a human typing `docker ps` does. Verified against a
+# rootless podman socket under the full hardening set: client 29.6.0 drives
+# podman 5.8 unmodified, because podman's socket serves the Docker API.
+#
+# docker-cli, not moby-engine: the client alone. A daemon in here would have
+# nothing to do — the whole point is that containers run on the host's engine.
+#
+# docker-compose because `docker compose` is a separate CLI plugin, not part of
+# docker-cli: with the client alone `docker ps` works but `docker compose` is an
+# unknown command. The package drops the v2 plugin at /usr/libexec/docker/cli-plugins,
+# where the client looks. A recipe that detects on compose files must ship it.
+packages    = ["docker-cli", "docker-compose"]
+# compose files, not testcontainers: a compose project names a container engine
+# on disk, whereas testcontainers is a library dependency this cannot see.
+detect      = ["compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"]

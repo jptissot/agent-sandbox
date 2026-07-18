@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Stub podman/docker for launcher tests: records argv, fakes container state.
+#
+# Only the launcher's own usage is faked:
+#   inspect NAME              -> exit 1 until a container has been "run"
+#   inspect -f {{...}} NAME   -> prints "true" once created
+#   run ...                   -> marks created
+#   rm ...                    -> clears created
+# Everything else succeeds silently.
+set -euo pipefail
+# LC_ALL=C for deterministic formatting across locales. We log argv with '%s'
+# (not '%q'), because bash %q shell-quotes commas even in C locale, and the
+# mount tests grep for literal commas in mount specs like :ro,z.
+export LC_ALL=C
+
+printf '%s\n' "$(printf '%s ' "$@")" >>"$FAKE_ENGINE_LOG"
+
+case "${1:-}" in
+  inspect)
+    if [ ! -f "$FAKE_ENGINE_STATE/created" ]; then
+      exit 1
+    fi
+    if [ "${2:-}" = "-f" ]; then
+      # Templates are not evaluated. Branch on which one the launcher asked for:
+      # the socket probe wants a Mounts lookup, everything else wants .State.
+      case "${3:-}" in
+        *docker.sock*)
+          [ -f "$FAKE_ENGINE_STATE/has-socket" ] && printf 'yes\n'
+          ;;
+        *ssh-agent.sock*)
+          # Two templates hit this path: the presence probe (prints "yes") and the
+          # mount-source probe (prints {{.Source}}). Distinguish by the .Source ref.
+          if [[ "${3}" == *.Source* ]]; then
+            [ -f "$FAKE_ENGINE_STATE/ssh-socket-source" ] && cat "$FAKE_ENGINE_STATE/ssh-socket-source"
+          else
+            [ -f "$FAKE_ENGINE_STATE/has-ssh-socket" ] && printf 'yes\n'
+          fi
+          ;;
+        *)
+          printf 'true\n'
+          ;;
+      esac
+    fi
+    exit 0
+    ;;
+  image)
+    if [ "${2:-}" = "inspect" ] && [ ! -f "$FAKE_ENGINE_STATE/image-built" ]; then
+      exit 1
+    fi
+    ;;
+  build)
+    touch "$FAKE_ENGINE_STATE/image-built"
+    ;;
+  run)
+    touch "$FAKE_ENGINE_STATE/created"
+    # Mirror the real engine: what was mounted at create time is what inspect
+    # reports for the life of the container.
+    case "$*" in
+      *docker.sock*) touch "$FAKE_ENGINE_STATE/has-socket" ;;
+    esac
+    case "$*" in
+      *ssh-agent.sock*) touch "$FAKE_ENGINE_STATE/has-ssh-socket" ;;
+    esac
+    # Record the host path bound to the ssh socket, so a later inspect can report
+    # it the way a real engine does (.Source of the mount).
+    for arg in "$@"; do
+      case "$arg" in
+        *:/run/ssh-agent.sock)
+          printf '%s' "${arg%:/run/ssh-agent.sock}" >"$FAKE_ENGINE_STATE/ssh-socket-source"
+          ;;
+      esac
+    done
+    ;;
+  rm)
+    # The launcher's --new path removes the container and then re-tests
+    # container_exists. Leaving the marker made --new silently resume, so every
+    # --new test that started from an existing container proved nothing.
+    rm -f "$FAKE_ENGINE_STATE/created" "$FAKE_ENGINE_STATE/has-socket" \
+          "$FAKE_ENGINE_STATE/has-ssh-socket" "$FAKE_ENGINE_STATE/ssh-socket-source"
+    ;;
+esac
+exit 0

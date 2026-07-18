@@ -1,0 +1,4 @@
+name        = "python3"
+description = "Python 3 + pip"
+detect      = ["pyproject.toml", "requirements.txt", "setup.py"]
+packages    = ["python3", "python3-pip"]

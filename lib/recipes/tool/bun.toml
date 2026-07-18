@@ -1,0 +1,17 @@
+name        = "bun"
+description = "Bun JS runtime + package manager"
+# bun.lock is the default lockfile since Bun 1.2; bun.lockb is the older binary
+# one, still emitted when a project opts back in. bunfig.toml catches a project
+# configured but not yet installed.
+detect      = ["bun.lock", "bun.lockb", "bunfig.toml"]
+# Not in Fedora's repos, so it comes from the upstream installer. BUN_INSTALL
+# redirects it out of ~/.bun, which the persisted-home mount would hide.
+env         = { BUN_INSTALL = "/usr/local" }
+# BUN_INSTALL has a second effect worth naming: it also seeds the install cache
+# ($BUN_INSTALL/install/cache), and bun keeps its extract tempdir beside that
+# cache so it can rename() rather than copy. Left alone, that puts both on the
+# --read-only root and every `bun install` dies with "bun is unable to write
+# files to tempdir: ReadOnlyFileSystem". Pinning the cache into the writable
+# home fixes that and lets it persist across sandboxes.
+runtime_env = { BUN_INSTALL_CACHE_DIR = "/home/agent/.bun/install/cache" }
+install     = "curl -fsSL https://bun.sh/install | bash"
