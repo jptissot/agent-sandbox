@@ -61,7 +61,13 @@ Other common launches:
 agent-sandbox --new       # destroy + recreate the container (persisted home survives)
 agent-sandbox -- bash     # drop into a shell instead of running the agent
 agent-sandbox --build     # approve + build the project's .agent-sandbox/Containerfile
+agent-sandbox name        # print this project's container name (touches no engine)
+agent-sandbox exec -- ls  # run a command in the sandbox non-interactively
 ```
+
+`name` and `exec` are the supervisor channel: a script outside the sandbox can
+resolve the container for a directory, then drive a tool inside it (`tmux` is in
+the base image) with stdout, stderr and the exit code coming straight back.
 
 ## How it works
 

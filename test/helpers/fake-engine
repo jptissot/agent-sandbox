@@ -55,9 +55,22 @@ case "${1:-}" in
     # Find the command after the container name (and optional flags like -it).
     # The launcher calls: exec [-it] <container> <cmd...>
     shift  # remove 'exec'
-    # Skip flags (-it, -i, -t) and the container name
-    while [ "${1:-}" = -* ]; do shift; done
-    shift  # skip container name
+    # Skip flags and the container name. `case`, not `[ = -* ]` — inside `[`,
+    # `-*` is a literal two-character string, so the pattern never matches, and
+    # an unquoted `-*` can glob against the cwd instead. The value-taking flags
+    # are listed so a launcher change like `-u 1000` doesn't silently mistake
+    # the value for the container name and skip running the command.
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -u|--user|-w|--workdir|-e|--env)
+          shift
+          [ "$#" -eq 0 ] || shift
+          ;;
+        -*) shift ;;
+        *)  break ;;
+      esac
+    done
+    [ "$#" -eq 0 ] || shift  # skip container name
     # Now $@ is the command to run inside the container.
     # For tests: run the actual command if it exists, else succeed silently.
     # This lets exec-mode tests verify real exit codes while the existing

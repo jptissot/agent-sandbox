@@ -69,6 +69,13 @@ PROJECT_DIR="$(pwd)"
 PROJECT_HASH="$(printf '%s' "$PROJECT_DIR" | sha256sum | cut -c1-12)"
 PROJECT_NAME="$(basename "$PROJECT_DIR")"
 CONTAINER_NAME="agentbox-${PROJECT_NAME}-${PROJECT_HASH}"
+# `name` is answered from $PWD alone, before anything is created: a query
+# subcommand must not seed .agent-sandbox/state/ into the directory it is asked
+# about, and must still work where that directory is not writable.
+if [ "${1:-}" = "name" ]; then
+  echo "$CONTAINER_NAME"
+  exit 0
+fi
 PROJECT_STATE="$PROJECT_DIR/.agent-sandbox/state"
 mkdir -p "$PROJECT_STATE/home"
 # Seed ~/.inputrc so Ctrl+Backspace (backward-kill-word) works even though the
@@ -156,6 +163,19 @@ announce_home() {
   echo ">> home: $PROJECT_STATE/home" >&2
 }
 
+# The one launch invocation, shared by the resume and the fresh-create path so
+# the two cannot drift. `exec` in both: the engine replaces this shell, so its
+# exit status is what the caller sees, with no wrapper left in the process tree.
+#
+# Exec mode drops `-it`: an external supervisor pipes stdin/stdout and may have
+# no TTY at all, and asking the engine for one there fails outright.
+launch() {
+  if [ "$EXEC_MODE" -eq 1 ]; then
+    exec "$ENGINE" exec "$CONTAINER_NAME" "${RUN_CMD[@]}"
+  fi
+  exec "$ENGINE" exec -it "$CONTAINER_NAME" "${RUN_CMD[@]}"
+}
+
 # Is the Containerfile still waiting to be approved? Gate 1 below acts on this;
 # gate 2's message also reads it, so a project that trips both gates can be told
 # the one command that clears both.
@@ -174,13 +194,16 @@ containerfile_needs_approval() {
 # $IMAGE, not $IMAGE_TAG: the tag that runs is the one config.toml names, and
 # recomputing a tag from $PWD would build something else. IMAGE_TAG exists only
 # so `init` can generate a tag; the launcher never recomputes one.
+# Build logs go to stderr like every other launcher diagnostic: `exec` mode
+# reserves stdout for the command's own output, and a build can be triggered
+# from that path when the approved image is missing.
 build_image() {
   if ! "$ENGINE" image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
     echo ">> building $BASE_IMAGE" >&2
-    "$ENGINE" build -t "$BASE_IMAGE" -f "$REPO_DIR/Containerfile" "$REPO_DIR"
+    "$ENGINE" build -t "$BASE_IMAGE" -f "$REPO_DIR/Containerfile" "$REPO_DIR" >&2
   fi
   echo ">> building $IMAGE" >&2
-  "$ENGINE" build -t "$IMAGE" -f "$PROJECT_CONTAINERFILE" "$CONFIG_DIR"
+  "$ENGINE" build -t "$IMAGE" -f "$PROJECT_CONTAINERFILE" "$CONFIG_DIR" >&2
   containerfile_fingerprint >"$IMAGE_HASH_FILE"
 }
 
@@ -188,13 +211,9 @@ build_image() {
 # Dispatched before load_config: at init time there may be no config to load, and
 # a project whose config.toml is broken is exactly one that needs init to run.
 #
-# `name` and `exec` are also dispatched here. `name` needs only the container
-# name (computed above) and must not touch the engine. `exec` sets a mode flag
-# and falls through to the normal create/resume path below.
-if [ "${1:-}" = "name" ]; then
-  echo "$CONTAINER_NAME"
-  exit 0
-fi
+# `exec` is also dispatched here: it sets a mode flag, captures the command, and
+# falls through to the normal create/resume path below. (`name` answered even
+# earlier, up in the identity block, so it seeds no state.)
 if [ "${1:-}" = "exec" ]; then
   EXEC_MODE=1
   shift
@@ -212,6 +231,10 @@ if [ "${1:-}" = "exec" ]; then
     exit 1
   fi
   RUN_CMD=("$@")
+  # Consume the command: everything after `--` belongs to the container, not to
+  # this script. Left in place, the flag loop below would read the *command's*
+  # argv, so `exec -- --new tmux ...` would destroy the running sandbox.
+  set --
 else
   EXEC_MODE=0
 fi
@@ -669,13 +692,7 @@ if container_exists; then
     wait_until_running
   fi
   announce_home
-  if [ "$EXEC_MODE" -eq 1 ]; then
-    # Non-interactive exec: no TTY, stream output, propagate exit code.
-    # Not `exec` — we need $? from the engine to exit with the right code.
-    "$ENGINE" exec "$CONTAINER_NAME" "${RUN_CMD[@]}"
-    exit $?
-  fi
-  exec "$ENGINE" exec -it "$CONTAINER_NAME" "${RUN_CMD[@]}"
+  launch
 fi
 
 # --- Fresh create ---
@@ -888,9 +905,4 @@ apply_config_entries
 printf '%s' "$CONFIG_FP" >"$FINGERPRINT_FILE"
 wait_until_running
 announce_home
-if [ "$EXEC_MODE" -eq 1 ]; then
-  # Non-interactive exec: no TTY, stream output, propagate exit code.
-  "$ENGINE" exec "$CONTAINER_NAME" "${RUN_CMD[@]}"
-  exit $?
-fi
-exec "$ENGINE" exec -it "$CONTAINER_NAME" "${RUN_CMD[@]}"
+launch
