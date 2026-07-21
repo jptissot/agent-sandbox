@@ -416,3 +416,7 @@ sys.exit(0 if "/home/agent/go/bin" in path else 1)
   grep -q 'ca-certificates' "$REPO_ROOT/Containerfile"
   grep -q 'useradd -m -u 1000' "$REPO_ROOT/Containerfile"
 }
+
+@test "the base Containerfile ships tmux for the external-supervisor channel" {
+  grep -q 'tmux' "$REPO_ROOT/Containerfile"
+}

@@ -38,7 +38,7 @@ needed when a project ships an `.agent-sandbox/config.toml`.
 Three cooperating pieces, split so that config/recipe parsing is testable
 without a container engine:
 
-- **`agent-sandbox`** (bash, ~850 lines) — the launcher. The *only* thing that
+- **`agent-sandbox`** (bash, ~900 lines) — the launcher. The *only* thing that
   touches the engine. Resolves per-project identity, loads config, enforces the
   approval gates, then `run`/`start` + `exec`. Read this first.
 - **`lib/parse-config.py`** — reads `config.toml` + `config.local.toml`, emits
@@ -121,3 +121,10 @@ read-only root — see `bun.toml`).
 - The launcher tests run against `test/helpers/fake-engine` on `PATH`; when you
   add an engine call to the launcher, teach the fake engine to answer it or the
   tests break.
+
+## Maintaining this file
+
+Keep this file for knowledge useful to almost every future agent session in this project.
+Do not repeat what the codebase already shows; point to the authoritative file or command instead.
+Prefer rewriting or pruning existing entries over appending new ones.
+When updating this file, preserve this bar for all agents and keep entries concise.

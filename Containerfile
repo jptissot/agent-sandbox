@@ -7,6 +7,7 @@ FROM fedora:44
 RUN dnf install -y \
       git curl ca-certificates gnupg2 \
       ripgrep fd-find jq which \
+      tmux \
     && dnf clean all
 # Starship prompt (cross-shell, git-aware, fast). Installed as root so it lands
 # in /usr/local/bin; config is seeded by the launcher into the persisted home.

@@ -51,6 +51,48 @@ case "${1:-}" in
   build)
     touch "$FAKE_ENGINE_STATE/image-built"
     ;;
+  exec)
+    # Find the command after the container name (and optional flags like -it).
+    # The launcher calls: exec [-it] <container> <cmd...>
+    shift  # remove 'exec'
+    # Skip flags and the container name, noting whether a TTY was asked for.
+    # `case`, not `[ = -* ]` — inside `[`, `-*` is a literal two-character
+    # string, so the pattern never matches, and an unquoted `-*` can glob
+    # against the cwd instead. The value-taking flags are listed so a launcher
+    # change like `-u 1000` doesn't silently mistake the value for the
+    # container name.
+    TTY=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -u|--user|-w|--workdir|-e|--env)
+          shift
+          [ "$#" -eq 0 ] || shift
+          ;;
+        --tty) TTY=1; shift ;;
+        --*)   shift ;;
+        -*)
+          # Short flags cluster: -it, -ti, -t are all a TTY request.
+          case "$1" in *t*) TTY=1 ;; esac
+          shift
+          ;;
+        *) break ;;
+      esac
+    done
+    [ "$#" -eq 0 ] || shift  # skip container name
+    # Now $@ is the command the launcher wants run inside the container.
+    #
+    # Only the non-TTY (exec-subcommand) path actually runs it, so exec tests
+    # can assert real exit codes and real stdout. The interactive `-it` path
+    # must NOT: its command is the *harness* (`agent`, `pi`, `opencode`), and
+    # this stub runs on the host, outside any container. A maintainer with one
+    # of those on PATH would otherwise have the unit suite launch the real
+    # interactive TUI on their machine.
+    if [ "$TTY" -eq 0 ] && [ "$#" -gt 0 ] && command -v "$1" >/dev/null 2>&1; then
+      "$@"
+      exit $?
+    fi
+    exit 0
+    ;;
   run)
     touch "$FAKE_ENGINE_STATE/created"
     # Mirror the real engine: what was mounted at create time is what inspect
