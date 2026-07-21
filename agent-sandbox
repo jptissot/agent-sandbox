@@ -54,7 +54,8 @@ EOF
 
 # Answered before any project setup, so `--help` prints even where .agent-sandbox/
 # is broken and without seeding state. Stops at `--` so `agent-sandbox -- cmd --help`
-# reaches cmd, and skips `init`, whose own --help is handled by init.py.
+# reaches cmd, and skips the subcommands (`init`, `name`, `exec`), whose arguments
+# are theirs to interpret — init's own --help is handled by init.py.
 if [ "${1:-}" != "init" ] && [ "${1:-}" != "name" ] && [ "${1:-}" != "exec" ]; then
   for arg in "$@"; do
     case "$arg" in
