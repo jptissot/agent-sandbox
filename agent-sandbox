@@ -7,6 +7,8 @@
 #   agent-sandbox                 # attach/create sandbox for $PWD, run `agent`
 #   agent-sandbox --new           # destroy + recreate the sandbox for $PWD
 #   agent-sandbox -- <cmd> [args] # run an arbitrary command instead of `agent`
+#   agent-sandbox name            # print the container name and exit
+#   agent-sandbox exec -- <cmd>   # run <cmd> inside the sandbox non-interactively
 #   agent-sandbox init            # generate .agent-sandbox/ for this project
 #   agent-sandbox --help          # full usage (flags, env vars, subcommands)
 #
@@ -33,6 +35,8 @@ Usage:
   agent-sandbox --build          rebuild the project image, then run
   agent-sandbox --bash [-- ...]  run bash instead of the agent (extra args go to bash)
   agent-sandbox -- <cmd> [args]  run an arbitrary command instead of the agent
+  agent-sandbox name             print the container name for $PWD and exit
+  agent-sandbox exec -- <cmd>    run <cmd> inside the sandbox non-interactively
   agent-sandbox init [options]   generate .agent-sandbox/ for this project
   agent-sandbox --help           show this help
 
@@ -51,7 +55,7 @@ EOF
 # Answered before any project setup, so `--help` prints even where .agent-sandbox/
 # is broken and without seeding state. Stops at `--` so `agent-sandbox -- cmd --help`
 # reaches cmd, and skips `init`, whose own --help is handled by init.py.
-if [ "${1:-}" != "init" ]; then
+if [ "${1:-}" != "init" ] && [ "${1:-}" != "name" ] && [ "${1:-}" != "exec" ]; then
   for arg in "$@"; do
     case "$arg" in
       --) break ;;
@@ -183,6 +187,34 @@ build_image() {
 # --- init subcommand ---
 # Dispatched before load_config: at init time there may be no config to load, and
 # a project whose config.toml is broken is exactly one that needs init to run.
+#
+# `name` and `exec` are also dispatched here. `name` needs only the container
+# name (computed above) and must not touch the engine. `exec` sets a mode flag
+# and falls through to the normal create/resume path below.
+if [ "${1:-}" = "name" ]; then
+  echo "$CONTAINER_NAME"
+  exit 0
+fi
+if [ "${1:-}" = "exec" ]; then
+  EXEC_MODE=1
+  shift
+  # `exec -- <cmd...>` — the -- is mandatory so the boundary between flags and
+  # the command is explicit. Without it, `exec ls -la` would be ambiguous with
+  # a future `ls` subcommand.
+  if [ "${1:-}" != "--" ]; then
+    echo "agent-sandbox: exec requires -- before the command" >&2
+    echo "agent-sandbox: usage: agent-sandbox exec -- <cmd> [args]" >&2
+    exit 1
+  fi
+  shift
+  if [ "$#" -eq 0 ]; then
+    echo "agent-sandbox: exec requires a command" >&2
+    exit 1
+  fi
+  RUN_CMD=("$@")
+else
+  EXEC_MODE=0
+fi
 if [ "${1:-}" = "init" ]; then
   shift
   # `init --help`/`-h`: let init.py print its usage, then stop. Its exit 0 is
@@ -449,21 +481,24 @@ while true; do
     *)       break ;;
   esac
 done
-if [ "$BASH" -eq 1 ]; then
-  RUN_CMD=(bash)
-  if [ "${1:-}" = "--" ]; then
-    shift
-    RUN_CMD+=("$@")
-  elif [ "$#" -gt 0 ]; then
-    RUN_CMD+=("$@")
-  fi
-else
-  RUN_CMD=("${DEFAULT_CMD[@]}")
-  if [ "${1:-}" = "--" ]; then
-    shift
-    RUN_CMD=("$@")
-  elif [ "$#" -gt 0 ]; then
-    RUN_CMD=("${DEFAULT_CMD[@]}" "$@")
+# When exec subcommand set RUN_CMD above, skip the default-command wiring.
+if [ "$EXEC_MODE" -eq 0 ]; then
+  if [ "$BASH" -eq 1 ]; then
+    RUN_CMD=(bash)
+    if [ "${1:-}" = "--" ]; then
+      shift
+      RUN_CMD+=("$@")
+    elif [ "$#" -gt 0 ]; then
+      RUN_CMD+=("$@")
+    fi
+  else
+    RUN_CMD=("${DEFAULT_CMD[@]}")
+    if [ "${1:-}" = "--" ]; then
+      shift
+      RUN_CMD=("$@")
+    elif [ "$#" -gt 0 ]; then
+      RUN_CMD=("${DEFAULT_CMD[@]}" "$@")
+    fi
   fi
 fi
 # --new is the approval: it recreates the container, which rewrites CONFIG_FP.
@@ -634,6 +669,12 @@ if container_exists; then
     wait_until_running
   fi
   announce_home
+  if [ "$EXEC_MODE" -eq 1 ]; then
+    # Non-interactive exec: no TTY, stream output, propagate exit code.
+    # Not `exec` — we need $? from the engine to exit with the right code.
+    "$ENGINE" exec "$CONTAINER_NAME" "${RUN_CMD[@]}"
+    exit $?
+  fi
   exec "$ENGINE" exec -it "$CONTAINER_NAME" "${RUN_CMD[@]}"
 fi
 
@@ -847,4 +888,9 @@ apply_config_entries
 printf '%s' "$CONFIG_FP" >"$FINGERPRINT_FILE"
 wait_until_running
 announce_home
+if [ "$EXEC_MODE" -eq 1 ]; then
+  # Non-interactive exec: no TTY, stream output, propagate exit code.
+  "$ENGINE" exec "$CONTAINER_NAME" "${RUN_CMD[@]}"
+  exit $?
+fi
 exec "$ENGINE" exec -it "$CONTAINER_NAME" "${RUN_CMD[@]}"

@@ -51,6 +51,25 @@ case "${1:-}" in
   build)
     touch "$FAKE_ENGINE_STATE/image-built"
     ;;
+  exec)
+    # Find the command after the container name (and optional flags like -it).
+    # The launcher calls: exec [-it] <container> <cmd...>
+    shift  # remove 'exec'
+    # Skip flags (-it, -i, -t) and the container name
+    while [ "${1:-}" = -* ]; do shift; done
+    shift  # skip container name
+    # Now $@ is the command to run inside the container.
+    # For tests: run the actual command if it exists, else succeed silently.
+    # This lets exec-mode tests verify real exit codes while the existing
+    # interactive tests (which run `agent` or other CLIs not on PATH) pass.
+    if [ "$#" -gt 0 ]; then
+      if command -v "${1}" >/dev/null 2>&1; then
+        "$@"
+        exit $?
+      fi
+    fi
+    exit 0
+    ;;
   run)
     touch "$FAKE_ENGINE_STATE/created"
     # Mirror the real engine: what was mounted at create time is what inspect

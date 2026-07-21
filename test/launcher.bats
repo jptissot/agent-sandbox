@@ -1291,3 +1291,103 @@ EOF
   # The launcher-supplied internals stay hidden.
   [[ "$output" != *"--image-tag"* ]]
 }
+
+# --- name subcommand ---
+
+@test "name prints the container name and exits 0" {
+  cd "$PROJECT"
+  run "$LAUNCHER" name
+  [ "$status" -eq 0 ]
+  expected="agentbox-project-$(printf '%s' "$PROJECT" | sha256sum | cut -c1-12)"
+  [ "$output" = "$expected" ]
+}
+
+@test "name does not touch the engine" {
+  cd "$PROJECT"
+  run "$LAUNCHER" name
+  [ "$status" -eq 0 ]
+  [ ! -s "$FAKE_ENGINE_LOG" ]
+}
+
+@test "name works with no .agent-sandbox directory" {
+  rmdir "$PROJECT/.agent-sandbox"
+  cd "$PROJECT"
+  run "$LAUNCHER" name
+  [ "$status" -eq 0 ]
+  [[ "$output" == agentbox-project-* ]]
+}
+
+# --- exec subcommand ---
+
+@test "exec runs a command non-interactively (no -it)" {
+  cd "$PROJECT"
+  run "$LAUNCHER" exec -- true
+  [ "$status" -eq 0 ]
+  # The exec should NOT have -it flags.
+  exec_line=$(grep '^exec ' "$FAKE_ENGINE_LOG" || true)
+  [[ "$exec_line" != *"-it"* ]]
+}
+
+@test "exec creates the container if it does not exist" {
+  cd "$PROJECT"
+  run "$LAUNCHER" exec -- true
+  [ "$status" -eq 0 ]
+  grep -q '^run ' "$FAKE_ENGINE_LOG"
+}
+
+@test "exec resumes an existing container" {
+  cd "$PROJECT"
+  run "$LAUNCHER" exec -- true
+  [ "$status" -eq 0 ]
+  : >"$FAKE_ENGINE_LOG"
+  run "$LAUNCHER" exec -- true
+  [ "$status" -eq 0 ]
+  # No new run: the container was resumed, not recreated.
+  ! grep -q '^run ' "$FAKE_ENGINE_LOG"
+}
+
+@test "exec without -- before the command fails" {
+  cd "$PROJECT"
+  run "$LAUNCHER" exec true
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"requires --"* ]]
+}
+
+@test "exec without a command fails" {
+  cd "$PROJECT"
+  run "$LAUNCHER" exec --
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"requires a command"* ]]
+}
+
+@test "exec propagates the command exit code" {
+  cd "$PROJECT"
+  run "$LAUNCHER" exec -- sh -c 'exit 42'
+  [ "$status" -eq 42 ]
+}
+
+@test "exec streams stdout from the command" {
+  cd "$PROJECT"
+  run "$LAUNCHER" exec -- sh -c 'echo hello-from-exec'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"hello-from-exec"* ]]
+}
+
+@test "existing interactive behavior is unchanged (default still uses -it)" {
+  cd "$PROJECT"
+  run "$LAUNCHER" -- true
+  [ "$status" -eq 0 ]
+  exec_line=$(grep '^exec ' "$FAKE_ENGINE_LOG" || true)
+  [[ "$exec_line" == *"-it"* ]]
+}
+
+@test "existing interactive behavior is unchanged (resume still uses -it)" {
+  cd "$PROJECT"
+  run "$LAUNCHER" -- true
+  [ "$status" -eq 0 ]
+  : >"$FAKE_ENGINE_LOG"
+  run "$LAUNCHER" -- true
+  [ "$status" -eq 0 ]
+  exec_line=$(grep '^exec ' "$FAKE_ENGINE_LOG" || true)
+  [[ "$exec_line" == *"-it"* ]]
+}
